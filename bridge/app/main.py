@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, quote
 from typing import Any, Optional
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ValidationError
 from contracts.entitlement import (
     DeviceActivationDTO,
@@ -49,11 +49,15 @@ from bridge.app.services.trial_claim import (
     client_ip_key,
     normalize_fingerprint,
     trial_duration_hours,
+    daily_beta_trial_hours,
+    shanghai_claim_day,
+    DAILY_BETA_TRIAL_PLAN,
     trials_enabled,
     validate_hardware_extras,
 )
 from bridge.app.services import tiers as _tiers
 from bridge.app.services import referral as _referral
+from bridge.app.services import feedback as _feedback
 from bridge.app.services.release_distribution import (
     ReleaseDistributionError,
     ReleaseStore,
@@ -143,6 +147,8 @@ class RunReleaseRequest(BaseModel):
 class TrialClaimRequest(BaseModel):
     # Same hardware shape as /v1/devices/activate; duration/plan are never client-supplied.
     hardware: HardwareFingerprint
+    claim_kind: Optional[str] = None
+    license_key: Optional[str] = None
 
 
 class OfflineIssueRequest(BaseModel):
@@ -370,7 +376,7 @@ async def subscription_admin(request: Request, message: str = "", status: str = 
     return f"""<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>刷刷宝订阅管理</title>
 <style>body{{font:15px system-ui;margin:32px;color:#1f2937}}main{{max-width:1180px;margin:auto}}form{{display:inline-block;margin:3px}}input{{padding:6px;margin:2px}}button{{padding:6px 10px;cursor:pointer}}.danger{{color:#a00}}table{{width:100%;border-collapse:collapse;margin-top:20px}}td,th{{border-bottom:1px solid #ddd;padding:8px;text-align:left;vertical-align:top}}.notice,.error{{padding:8px;background:#ecfdf5}}.error{{background:#fef2f2}}.warn{{color:#92400e}}.key{{font-family:monospace;font-size:13px}}ul.devices{{margin:2px 0;padding-left:16px;font-size:13px}}ul.devices li{{margin:2px 0}}.copy{{padding:2px 6px;font-size:12px}}</style>
 <script>var pipDefaults={pip_defaults};function setPipDefault(){{var tier=document.querySelector("select[name='tier']").value;var included=!!pipDefaults[tier];var option=document.getElementById('pip-background-option');option.checked=included;option.disabled=included;document.getElementById('confirm-pip-label').hidden=included;}}function copyKey(btn){{var v=btn.dataset.key;navigator.clipboard.writeText(v).then(function(){{btn.textContent='已复制';setTimeout(function(){{btn.textContent='复制'}},1500);}}).catch(function(){{}});}}</script></head><body><main>
-<h1>刷刷宝订阅管理</h1><p>本页只绑定 <code>127.0.0.1</code>。创建后复制密钥，在刷刷宝看板点击“激活密钥”填入。 <a href='/admin/releases'>发布策略</a></p>{notice}{list_error_html}
+<h1>刷刷宝订阅管理</h1><p>本页只绑定 <code>127.0.0.1</code>。创建后复制密钥，在刷刷宝看板点击“激活密钥”填入。 <a href='/admin/releases'>发布策略</a></p>{notice}{list_error_html}{_feedback_cards_html()}
 <h2>创建测试密钥</h2><form method='post' action='/admin/licenses'><label>测试标识 <input name='customer_id' value='manual-test'></label><label>邮箱 <input name='email' value='test@example.invalid'></label><label>档位 <select name='tier' onchange='setPipDefault()'><option value='test'>内测用户 (test)</option><option value='go'>Go 订阅 (1 天)</option><option value='plus'>Plus 订阅 · 天卡 (1 天)</option><option value='pro'>Pro 订阅 · 周卡 (7 天)</option><option value='max'>Max 订阅 · 月卡 (30 天)</option><option value='ultra'>Ultra 永久用户</option></select></label><label>有效天数(仅内测) <input name='days' type='number' value='1' min='1' max='365'></label><label>设备上限 <input name='device_limit' type='number' value='3' min='1' max='10'></label><label><input name='starts_on_first_activation' type='checkbox' value='1' checked> 首次激活起算</label><input type='hidden' name='pip_background' value='0'><label><input id='pip-background-option' name='pip_background' type='checkbox' value='1'> 含画中画</label><label id='confirm-pip-label'><input name='confirm_pip' type='checkbox' value='1'> 确认画中画授权（写审计日志）</label><label><input name='confirm_ultra' type='checkbox' value='1'> 确认签发 Ultra（写审计日志）</label><button>生成密钥</button></form>
 <script>setPipDefault();</script><h2>已有密钥</h2><form method='get' action='/admin' style='display:inline-block;margin-bottom:8px'><label>状态 <select name='status'><option value=''>全部</option>{filter_options}</select></label><button>筛选</button></form>
 <table><thead><tr><th>密钥</th><th>状态</th><th>到期时间</th><th>归属</th><th>设备</th><th>管理</th></tr></thead><tbody>{rows or '<tr><td colspan=6>暂无密钥</td></tr>'}</tbody></table>
@@ -1037,22 +1043,316 @@ async def claim_trial(request: Request):
     claim = getattr(keygen_provider, "claim_device_trial", None)
     if not callable(get_trial) or not callable(claim):
         return _trial_error(403, CODE_DISABLED)
-    if get_trial(fingerprint) is None:
+    is_daily_beta = getattr(req, "claim_kind", None) == "daily_beta"
+    get_daily = getattr(getattr(keygen_provider, "event_store", None), "get_beta_daily_trial", None)
+    need_ip_budget = (
+        (get_daily(fingerprint, shanghai_claim_day()) is None)
+        if (is_daily_beta and callable(get_daily))
+        else (get_trial(fingerprint) is None)
+    )
+    if need_ip_budget:
         # Per-IP budget is only spent on attempts that could mint a NEW trial,
         # so retries/repeats for an already-claimed machine never get 429 from it.
         allowed, retry_after = _TRIAL_RATE_LIMITS.per_ip.hit(ip_key)
         if not allowed:
             return _trial_error(429, CODE_RATE_LIMITED, {"Retry-After": str(retry_after)})
     try:
-        dto = await claim(
-            hardware,
-            client_ip=ip_key,
-            duration=timedelta(hours=trial_duration_hours()),
-        )
+        claim_kwargs = {"client_ip": ip_key}
+        if is_daily_beta:
+            claim_kwargs["claim_kind"] = "daily_beta"
+            claim_kwargs["license_key"] = getattr(req, "license_key", None)
+        else:
+            claim_kwargs["duration"] = timedelta(hours=trial_duration_hours())
+        dto = await claim(hardware, **claim_kwargs)
     except TrialClaimError as exc:
         return _trial_error(409, exc.code)
-    return {"ok": True, "license_key": dto.license_key, "expires_at": _utc_iso(dto.expires_at),
+    base = {"ok": True, "license_key": dto.license_key, "expires_at": _utc_iso(dto.expires_at),
             "plan": dto.plan, "tier": dto.tier, "tier_name": dto.tier_name, "is_beta_user": dto.is_beta_user}
+    if is_daily_beta:
+        now_approx = dto.expires_at - timedelta(hours=daily_beta_trial_hours()) if dto.expires_at else None
+        base["claim_kind"] = "daily_beta"
+        base["claim_day"] = shanghai_claim_day(now_approx)
+        base["duration_hours"] = daily_beta_trial_hours()
+        base["daily_trial_eligible"] = True
+    return base
+
+
+# ---- Beta feedback: POST /v1/feedback/submit, /v1/feedback/status + /admin review ----
+def _feedback_store() -> "_feedback.FeedbackStore":
+    return keygen_provider.event_store.feedback
+
+
+def _feedback_error(exc: "_feedback.FeedbackError") -> JSONResponse:
+    return JSONResponse(status_code=_feedback.HTTP_STATUS.get(exc.code, 400),
+                        content={"ok": False, "code": exc.code, "message": exc.message})
+
+
+async def _feedback_body(request: Request, max_bytes: int = _feedback.MAX_BODY_BYTES) -> dict:
+    cl = request.headers.get("content-length") or ""
+    if cl.isdigit() and int(cl) > max_bytes:
+        raise _feedback.FeedbackError("FEEDBACK_TOO_LARGE", "request body too large")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise _feedback.FeedbackError("FEEDBACK_TOO_LARGE", "request body too large")
+        chunks.append(chunk)
+    body = b"".join(chunks)
+    try:
+        raw = json.loads(body)
+    except ValueError:
+        raise _feedback.FeedbackError("FEEDBACK_INVALID", "JSON body required")
+    if not isinstance(raw, dict):
+        raise _feedback.FeedbackError("FEEDBACK_INVALID", "JSON object required")
+    return raw
+
+
+def _feedback_fingerprint(raw: dict) -> str:
+    try:
+        return normalize_fingerprint(HardwareFingerprint.model_validate(raw.get("hardware")).fingerprint)
+    except (ValidationError, TrialClaimError, ValueError, TypeError):
+        raise _feedback.FeedbackError("FEEDBACK_INVALID", "hardware.fingerprint must be 64 hex characters")
+
+
+def _feedback_holder_proof(fp: str, license_key: str) -> str:
+    """Holder proof for submit. Returns the proven license_id ('' for a persistent beta fingerprint
+    without a supplied key). Fail-closed: raises FEEDBACK_NOT_ELIGIBLE (not beta / key not bound to fp)."""
+    deny = lambda why: _feedback.FeedbackError("FEEDBACK_NOT_ELIGIBLE", why)
+    store = getattr(keygen_provider, "event_store", None)
+    licenses = getattr(keygen_provider, "licenses", None)
+    activations = getattr(keygen_provider, "activations", None)
+    if store is None or not isinstance(licenses, dict) or not isinstance(activations, dict):
+        raise deny("provider cannot verify device ownership")
+    beta_fp = _referral.is_beta_fp(store._conn, fp)
+    if not license_key:
+        if beta_fp:
+            return ""
+        raise deny("license_key required")
+    rec = next((r for r in licenses.values() if r.get("key") == license_key), None)
+    if rec is None or not any(str(d.get("fingerprint") or "").lower() == fp for d in activations.get(rec["id"], [])):
+        raise deny("license_key is not bound to this device")
+    if rec.get("status") == LicenseStatus.REVOKED:
+        raise deny("license revoked")
+    if not (beta_fp or _tiers.is_beta_record(rec) or rec.get("tier") in ("beta", "test")):
+        raise deny("feedback is open to beta users only")
+    return rec["id"]
+
+
+@app.post("/v1/feedback/submit")
+async def feedback_submit(request: Request):
+    try:
+        raw = await _feedback_body(request)
+        fp = _feedback_fingerprint(raw)
+        parsed = _feedback.parse_submit(raw)
+        license_id = _feedback_holder_proof(fp, parsed["license_key"])
+        ip_key = client_ip_key(request.headers, request.client.host if request.client else None)
+        row, token = _feedback_store().submit(fp, parsed, license_id, ip_key)
+    except _feedback.FeedbackError as exc:
+        return _feedback_error(exc)
+    return {"ok": True, "feedback_id": row["feedback_id"], "receipt_token": token,
+            "created_at": row["created_at"], "status": "pending" if row["status"] == "granting" else row["status"],
+            "request_id": row["request_id"]}
+
+
+@app.post("/v1/feedback/status")
+async def feedback_status(request: Request):
+    try:
+        raw = await _feedback_body(request)
+        fp = _feedback_fingerprint(raw)
+        fid, token = raw.get("feedback_id"), raw.get("receipt_token")
+        if not (isinstance(fid, str) and fid and len(fid) <= 64 and isinstance(token, str) and token and len(token) <= 256):
+            raise _feedback.FeedbackError("FEEDBACK_INVALID", "feedback_id and receipt_token required")
+        row = _feedback_store().verify_receipt(fid, token, fp)
+    except _feedback.FeedbackError as exc:
+        return _feedback_error(exc)
+    final = row["status"] in ("approved_granted", "rejected")
+    out = {"ok": True, "feedback_id": fid, "created_at": row["created_at"],
+           "status": row["status"] if final else "pending",
+           # agent pre-screen notes live in review_note: only expose the Owner's final note
+           "review_note": (row["review_note"] or "") if final else ""}
+    if row["status"] == "approved_granted":
+        out.update(granted_card=row["granted_card"], grant_id=row["grant_id"],
+                   reward_tier=row["reward_tier"], expires_at=row["reward_expires_at"] or "")
+    return out
+
+
+async def _admin_values(request: Request) -> tuple[dict, bool]:
+    if "json" in (request.headers.get("content-type") or "").lower():
+        try:
+            values = await request.json()
+        except ValueError:
+            values = None
+        if not isinstance(values, dict):
+            raise HTTPException(status_code=400, detail="INVALID_REQUEST: JSON object body required")
+        return values, True
+    return await _form_values(request), False
+
+
+@app.get("/admin/feedback")
+async def admin_list_feedback(request: Request, status: str = "", limit: int = 100):
+    _require_admin(request)
+    store = _feedback_store()
+    return {"ok": True, "counts": store.counts(),
+            "items": [_feedback.admin_view(r) for r in store.list(status.strip(), limit)]}
+
+
+@app.get("/admin/feedback/{feedback_id}/screenshots/{index}")
+async def admin_feedback_screenshot(feedback_id: str, index: int, request: Request):
+    _require_admin(request)
+    blob = _feedback_store().blob(feedback_id, "shot", index)
+    if blob is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return Response(content=blob[1], media_type=blob[0], headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/admin/feedback/{feedback_id}/diagnostics")
+async def admin_feedback_diagnostics(feedback_id: str, request: Request):
+    _require_admin(request)
+    blob = _feedback_store().blob(feedback_id, "diag", 0)
+    if blob is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return Response(content=blob[1], media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{feedback_id}-diagnostics.zip"',
+                             "X-Content-Type-Options": "nosniff"})
+
+
+@app.post("/admin/feedback/triage")
+async def admin_triage_feedback(request: Request):
+    """Agent pre-screen: label / summary / suggested tier / note only. Never grants or changes status."""
+    _require_admin(request)
+    values, _ = await _admin_values(request)
+    tier = str(values.get("suggested_tier") or "").strip()
+    if tier and tier not in _feedback.DECISIONS:
+        raise HTTPException(status_code=400, detail=f"INVALID_TIER: suggested_tier must be one of {', '.join(_feedback.DECISIONS)}")
+    try:
+        row = _feedback_store().triage(str(values.get("feedback_id") or ""), str(values.get("label") or "")[:64],
+                                       str(values.get("summary") or "")[:500], tier,
+                                       str(values.get("review_note") or "")[:500])
+    except _feedback.FeedbackError as exc:
+        return _feedback_error(exc)
+    _admin_audit({"action": "feedback_triage", "feedback_id": row["feedback_id"], "suggested_tier": tier,
+                  "client": (request.client.host if request.client else None)})
+    return {"ok": True, "feedback": _feedback.admin_view(row)}
+
+
+async def _feedback_issue(feedback_id: str, decision: str) -> LicenseDTO:
+    customer_id = f"feedback:{feedback_id}"
+    licenses = getattr(keygen_provider, "licenses", None)
+    to_dto = getattr(keygen_provider, "_to_dto", None)
+    if isinstance(licenses, dict) and callable(to_dto):
+        for rec in list(licenses.values()):
+            if rec.get("customer_id") == customer_id and rec.get("status") != LicenseStatus.REVOKED:
+                return to_dto(rec)
+    email = "feedback@example.invalid"
+    if decision == "trial_1h":
+        from bridge.app.services.trial_claim import DAILY_BETA_TRIAL_PLAN, TRIAL_FEATURES
+        return await keygen_provider.create_license(
+            customer_id, email, DAILY_BETA_TRIAL_PLAN, duration_days=0, device_limit=1,
+            features=list(TRIAL_FEATURES), tier="beta",
+            metadata={"tier": "beta", "is_beta_user": True, "is_daily_trial": True, "grace_days": 0,
+                      "issued_by": "feedback_reward", "feedback_id": feedback_id},
+            expires_at_override=datetime.now(timezone.utc) + timedelta(hours=1))
+    return await _batch_c_issue({"tier": decision, "device_limit": "1", "customer_id": customer_id,
+                                 "email": email}, "feedback_reward")
+
+
+def _feedback_decision_result(row: dict, *, idempotent: bool, requested: str) -> dict:
+    out = {"ok": True, "feedback_id": row["feedback_id"], "status": row["status"], "decision": row["decision"],
+           "idempotent": idempotent, "review_note": row["review_note"] or ""}
+    if idempotent and requested != row["decision"]:
+        out.update(ok=False, code="FEEDBACK_ALREADY_DECIDED",
+                   message=f"already decided as {row['decision']}; first decision wins")
+    if row["status"] == "approved_granted":
+        out["grant"] = _feedback.admin_view(row)["grant"]
+    return out
+
+
+@app.post("/admin/feedback/decide")
+async def admin_decide_feedback(request: Request):
+    """Owner one-click: plus(1d) / pro(7d) / max(30d) / trial_1h / reject. Strictly idempotent per
+    feedback_id: the first decision wins and later calls return it unchanged (no second card)."""
+    _require_admin(request)
+    values, is_json = await _admin_values(request)
+    fid = str(values.get("feedback_id") or "").strip()
+    decision = str(values.get("decision") or "").strip().lower()
+    note = str(values.get("review_note") or "").strip()[:500]
+    if decision not in _feedback.DECISIONS:
+        raise HTTPException(status_code=400, detail=f"INVALID_DECISION: decision must be one of {', '.join(_feedback.DECISIONS)}")
+    store = _feedback_store()
+    try:
+        outcome, row = store.begin_decision(fid, decision)
+    except _feedback.FeedbackError as exc:
+        if is_json:
+            return _feedback_error(exc)
+        return _admin_error("反馈不存在")
+    if outcome == "claimed":
+        try:
+            if decision == "reject":
+                row = store.finish_reject(fid, note)
+            else:
+                dto = await _feedback_issue(fid, decision)
+                row = store.finish_grant(fid, decision, f"fbk-{fid}", dto.license_key, dto.license_id, decision,
+                                         _utc_iso(dto.expires_at) if dto.expires_at else "", note)
+        except Exception:
+            store.abort_decision(fid)
+            raise
+        _admin_audit({"action": "feedback_decide", "feedback_id": fid, "decision": decision,
+                      "fingerprint_masked": _feedback.mask_fp(row["fingerprint"]),
+                      "license_id": row["reward_license_id"],
+                      "license_key_masked": _feedback.mask_card(row["granted_card"] or ""),
+                      "grant_id": row["grant_id"], "review_note": note,
+                      "issued_by": "local_admin", "client": (request.client.host if request.client else None)})
+        result = _feedback_decision_result(row, idempotent=False, requested=decision)
+    elif outcome == "busy":
+        if is_json:
+            return JSONResponse(status_code=409, content={"ok": False, "code": "FEEDBACK_DECISION_IN_PROGRESS",
+                                                          "feedback_id": fid})
+        return _admin_error("该反馈正在处理，请稍后刷新")
+    else:
+        result = _feedback_decision_result(row, idempotent=True, requested=decision)
+    if is_json:
+        return JSONResponse(status_code=200 if result["ok"] else 409, content=result)
+    if not result["ok"]:
+        return _admin_error(f"该反馈已处理为 {row['decision']}，不会重复发卡")
+    if decision == "reject":
+        return _admin_error("已拒绝该反馈")
+    return _admin_error(f"已通过并签发奖励（{decision}），用户端会在下次查询时自动领取")
+
+
+def _feedback_cards_html(limit: int = 20) -> str:
+    try:
+        rows = _feedback_store().list("pending", limit)
+    except Exception:
+        return ""
+    esc = html.escape
+    if not rows:
+        return "<h2>待审核反馈</h2><p>暂无待审核反馈</p>"
+    cards = ""
+    for row in rows:
+        fid = esc(row["feedback_id"])
+        thumbs = ""
+        for i, meta in enumerate(json.loads(row["shots_json"] or "[]")):
+            blob = _feedback_store().blob(row["feedback_id"], "shot", i)
+            if blob:
+                src = f"data:{blob[0]};base64,{base64.b64encode(blob[1]).decode()}"
+                thumbs += f"<a href='{src}' target='_blank'><img src='{src}' alt='{esc(meta.get('name', ''))}' style='height:90px;margin:2px;border:1px solid #ddd'></a>"
+        diag = (f" · <a href='/admin/feedback/{fid}/diagnostics'>诊断包</a>" if row["has_diagnostics"] else "")
+        agent = ""
+        if row["agent_label"] or row["agent_summary"] or row["agent_tier"]:
+            agent = (f"<p class='warn'>Agent 初筛：{esc(row['agent_label'] or '')} {esc(row['agent_summary'] or '')}"
+                     f" · 建议档位：{esc(row['agent_tier'] or '无')}</p>")
+        buttons = "".join(f"<button name='decision' value='{d}'>{label}</button>"
+                          for d, label in (("plus", "Plus 天卡"), ("pro", "Pro 周卡"), ("max", "Max 月卡"),
+                                           ("trial_1h", "1 小时试用")))
+        cards += (f"<div style='border:1px solid #ddd;padding:10px;margin:8px 0'>"
+                  f"<b>{esc(row['category'])}</b> · <span class='key'>{esc(_feedback.mask_fp(row['fingerprint']))}</span>"
+                  f" · {esc(row['created_at'])}{diag}<p style='white-space:pre-wrap'>{esc(row['content'])}</p>"
+                  f"{thumbs}{agent}"
+                  f"<form method='post' action='/admin/feedback/decide'><input type='hidden' name='feedback_id' value='{fid}'>"
+                  f"<input name='review_note' placeholder='备注（可选）' maxlength='200'>{buttons}"
+                  f"<button class='danger' name='decision' value='reject'>拒绝</button></form></div>")
+    return f"<h2>待审核反馈（{len(rows)}）</h2>{cards}"
 
 
 # ---- BATCH C: internal referral reward (loopback + shared secret; blocked at Caddy) ----

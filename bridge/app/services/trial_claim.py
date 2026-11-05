@@ -13,10 +13,14 @@ import re
 import threading
 import time
 from collections import deque
+from datetime import datetime, timedelta, timezone
 from typing import Deque, Dict, Mapping, Optional, Tuple
 
 TRIAL_DURATION_HOURS_DEFAULT = 24
 TRIAL_PLAN = "trial_1d_auto"
+# Daily 1-hour trial for persistent beta users (claim_kind="daily_beta"); never touches TRIAL_* above.
+DAILY_BETA_TRIAL_HOURS_DEFAULT = 1
+DAILY_BETA_TRIAL_PLAN = "beta_daily_1h"
 TRIAL_CUSTOMER_PREFIX = "trial-auto-"
 TRIAL_FEATURES = ["core", "automation", "trial_tier"]
 
@@ -61,6 +65,26 @@ def trial_duration_hours(env: Optional[Mapping[str, str]] = None) -> int:
     except ValueError:
         hours = TRIAL_DURATION_HOURS_DEFAULT
     return max(1, min(hours, 24 * 7))
+
+
+def daily_beta_trial_hours(env: Optional[Mapping[str, str]] = None) -> int:
+    source = os.environ if env is None else env
+    try:
+        hours = int(str(source.get("SHUABAO_DAILY_BETA_TRIAL_HOURS") or DAILY_BETA_TRIAL_HOURS_DEFAULT))
+    except ValueError:
+        hours = DAILY_BETA_TRIAL_HOURS_DEFAULT
+    return max(1, min(hours, 24))
+
+
+_SHANGHAI = timezone(timedelta(hours=8))
+
+
+def shanghai_claim_day(now: Optional[datetime] = None) -> str:
+    """Server-side UTC+8 calendar day (YYYY-MM-DD) used as the daily-trial ledger key."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(_SHANGHAI).strftime("%Y-%m-%d")
 
 
 def normalize_fingerprint(value: object) -> str:

@@ -34,6 +34,8 @@ class SqliteEventStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._trial_lock = threading.RLock()
         self._init_schema()
+        from bridge.app.services.feedback import FeedbackStore
+        self.feedback = FeedbackStore(self._conn, self._trial_lock)
 
     def _init_schema(self) -> None:
         self._conn.executescript("""
@@ -111,6 +113,18 @@ class SqliteEventStore:
                 claimed_at  TEXT NOT NULL,
                 expires_at  TEXT NOT NULL,
                 client_ip   TEXT
+            );
+
+            -- Daily 1-hour trial for persistent beta users: one row per (machine, UTC+8 day).
+            CREATE TABLE IF NOT EXISTS beta_daily_trial_claims (
+                fingerprint TEXT NOT NULL,
+                claim_day   TEXT NOT NULL,
+                license_id  TEXT NOT NULL,
+                license_key TEXT NOT NULL,
+                claimed_at  TEXT NOT NULL,
+                expires_at  TEXT NOT NULL,
+                client_ip   TEXT,
+                PRIMARY KEY (fingerprint, claim_day)
             );
         """)
         # BATCH C: additive referral ledger (rollback: referral.ROLLBACK_SQL).
@@ -428,6 +442,88 @@ class SqliteEventStore:
             "claimed_at": claimed_at,
             "expires_at": expires_at,
         }
+
+    _BETA_DAILY_COLS = "fingerprint, claim_day, license_id, license_key, claimed_at, expires_at, client_ip"
+
+    @staticmethod
+    def _beta_daily_row(row) -> dict | None:
+        if not row:
+            return None
+        return dict(zip(("fingerprint", "claim_day", "license_id", "license_key",
+                         "claimed_at", "expires_at", "client_ip"), row))
+
+    def get_beta_daily_trial(self, fp: str, claim_day: str) -> dict | None:
+        return self._beta_daily_row(self._conn.execute(
+            f"SELECT {self._BETA_DAILY_COLS} FROM beta_daily_trial_claims WHERE fingerprint = ? AND claim_day = ?",
+            (fp, claim_day),
+        ).fetchone())
+
+    def create_beta_daily_trial(
+        self,
+        fp: str,
+        claim_day: str,
+        license_id: str,
+        license_key: str,
+        expires_at,
+        client_ip: str | None = None,
+        now=None,
+        *,
+        license_record: dict | None = None,
+        activation_record: dict | None = None,
+    ) -> tuple[dict, str]:
+        """Atomically record the (fp, claim_day) daily trial.
+
+        One BEGIN IMMEDIATE transaction: if the day is already claimed returns
+        (existing_row, "daily_existing") and writes nothing; otherwise inserts the ledger
+        row (plus license/activation rows when records are supplied) and returns
+        (row, "daily_created").
+        """
+        def _iso(v):
+            return v.isoformat() if hasattr(v, "isoformat") else str(v)
+
+        claimed_at = _iso(now or datetime.now(timezone.utc))
+        exp_text = _iso(expires_at)
+        with self._trial_lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                existing = self._beta_daily_row(self._conn.execute(
+                    f"SELECT {self._BETA_DAILY_COLS} FROM beta_daily_trial_claims "
+                    "WHERE fingerprint = ? AND claim_day = ?", (fp, claim_day)).fetchone())
+                if existing:
+                    self._conn.execute("COMMIT")
+                    return existing, "daily_existing"
+                if license_record is not None:
+                    self._conn.execute(
+                        "INSERT INTO local_licenses (id, key, data_json, created_at) VALUES (?, ?, ?, ?)",
+                        (license_id, license_key, json.dumps(license_record, default=str), claimed_at),
+                    )
+                if activation_record is not None:
+                    self._conn.execute(
+                        """INSERT INTO local_activations
+                           (activation_id, license_id, fingerprint, data_json, activated_at)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (activation_record["id"], license_id, fp,
+                         json.dumps(activation_record, default=str), claimed_at),
+                    )
+                self._conn.execute(
+                    f"INSERT INTO beta_daily_trial_claims ({self._BETA_DAILY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (fp, claim_day, license_id, license_key, claimed_at, exp_text, client_ip),
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                existing = self.get_beta_daily_trial(fp, claim_day)
+                if existing:
+                    return existing, "daily_existing"
+                raise
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+        return {"fingerprint": fp, "claim_day": claim_day, "license_id": license_id,
+                "license_key": license_key, "claimed_at": claimed_at, "expires_at": exp_text,
+                "client_ip": client_ip}, "daily_created"
 
     def load_local_license(self, lic_id: str) -> dict | None:
         """Reload one persisted license record (used to recover in-memory state)."""

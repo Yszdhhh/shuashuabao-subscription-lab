@@ -37,13 +37,6 @@ logger = _logging.getLogger("shuabao.keygen_provider")
 # ---------------------------------------------------------------------------------------------
 
 
-# WEEKEND EVENT (2026-10-17~10-18): allow an expired self-service device trial
-# to be renewed once by re-claiming (+24h). Window closes automatically at
-# 2026-10-18 23:59 CST (= 2026-10-18 15:59 UTC). REVERT for the official
-# release: delete this constant + the event block in claim_device_trial.
-TRIAL_RECLAIM_EVENT_END_UTC = datetime(2026, 10, 18, 15, 59, tzinfo=timezone.utc)
-
-
 class InMemoryKeygenProvider(ILicenseProvider):
     def __init__(
         self,
@@ -671,6 +664,8 @@ class InMemoryKeygenProvider(ILicenseProvider):
         client_ip: Optional[str] = None,
         duration: timedelta = timedelta(hours=24),
         now: Optional[datetime] = None,
+        claim_kind: Optional[str] = None,
+        license_key: Optional[str] = None,
     ) -> LicenseDTO:
         """Self-service, one-per-machine trial bound to ``hardware.fingerprint``.
 
@@ -684,12 +679,176 @@ class InMemoryKeygenProvider(ILicenseProvider):
             TRIAL_CUSTOMER_PREFIX,
             TRIAL_FEATURES,
             TRIAL_PLAN,
+            DAILY_BETA_TRIAL_PLAN,
             TrialClaimError,
             normalize_fingerprint,
+            daily_beta_trial_hours,
+            shanghai_claim_day,
         )
+        from bridge.app.services import referral as _ref
 
         fp = normalize_fingerprint(hardware.fingerprint)
         now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+
+        # ------------------------------------------------------------------ #
+        # DAILY BETA TRIAL PATH: claim_kind == "daily_beta"                   #
+        # (completely separate from the normal 24 h self-service trial below) #
+        # ------------------------------------------------------------------ #
+        if claim_kind == "daily_beta":
+            if not hasattr(self.event_store, "get_beta_daily_trial"):
+                raise TrialClaimError("TRIAL_UNSUPPORTED", "event store cannot persist daily trials")
+
+            # 1. Verify persistent beta identity.
+            conn = self.event_store._conn  # same handle validate() uses for beta identity
+            is_beta = _ref.is_beta_fp(conn, fp)
+            if not is_beta and license_key:
+                # Try resolving via the supplied license_key.
+                supplied_rec = None
+                for r in self.licenses.values():
+                    if (r.get("key") == license_key or r.get("id") == license_key) and any(
+                        str(d.get("fingerprint") or "").lower() == fp for d in self.activations.get(r["id"], [])
+                    ):
+                        supplied_rec = r
+                        break
+                if supplied_rec is None and hasattr(self.event_store, "load_local_license"):
+                    store_rec = self.event_store.load_local_license_by_key(license_key) if hasattr(self.event_store, "load_local_license_by_key") else None
+                    if store_rec and any(str(d.get("fingerprint") or "").lower() == fp for d in self.activations.get(store_rec["id"], [])):
+                        supplied_rec = store_rec
+                if supplied_rec is not None and (
+                    _tiers.is_beta_record(supplied_rec)
+                    or supplied_rec.get("tier") in ("beta", "test")
+                ):
+                    is_beta = True
+            if not is_beta:
+                raise TrialClaimError(CODE_NOT_ELIGIBLE, "该设备无内测资格，无法领取每日试用")
+
+            # Idempotently register as beta user.
+            try:
+                _ref.mark_beta(conn, fp, None, "daily_beta_claim")
+            except Exception:
+                pass
+
+            # 2. Reject if device has any ACTIVE/GRACE/REVOKED/suspended card.
+            claim_day = shanghai_claim_day(now)
+            day_row = self.event_store.get_beta_daily_trial(fp, claim_day)
+            todays_license_id = day_row["license_id"] if day_row else None
+            for lic_id, rec in list(self.licenses.items()):
+                if lic_id == todays_license_id:
+                    continue  # today's own daily card: handled by the idempotent/expired ledger path below
+                if not any(str(d.get("fingerprint") or "").lower() == fp for d in list(self.activations.get(lic_id, []))):
+                    continue
+                st = rec.get("status")
+                blocked = st == LicenseStatus.REVOKED or bool(rec.get("suspended"))
+                exp = rec.get("expires_at")
+                if not blocked and st in (LicenseStatus.ACTIVE, LicenseStatus.TRIAL, LicenseStatus.GRACE):
+                    if not exp or now <= exp:
+                        blocked = True  # ACTIVE (or lifetime)
+                    else:
+                        try:
+                            g = int((rec.get("metadata") or {}).get("grace_days", 3))
+                        except (TypeError, ValueError):
+                            g = 3
+                        blocked = g > 0 and now <= exp + timedelta(days=g)  # still in GRACE
+                if blocked:
+                    raise TrialClaimError("TRIAL_NOT_ELIGIBLE", "当前已有有效或受限订阅，无需领取每日试用")
+
+            # 3. Daily-claim ledger check (day_row loaded above).
+            if day_row is not None:
+                # Idempotent: return same card if still valid; refuse if expired.
+                exp_text = day_row.get("expires_at", "")
+                try:
+                    exp_dt = datetime.fromisoformat(exp_text)
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                except (ValueError, TypeError):
+                    exp_dt = None
+                if exp_dt is not None and now < exp_dt:
+                    # Return same card — load from in-memory store or local_licenses.
+                    cached = self.licenses.get(day_row["license_id"])
+                    if cached is None and hasattr(self.event_store, "load_local_license"):
+                        cached = self.event_store.load_local_license(day_row["license_id"])
+                        if cached is not None:
+                            self.licenses[cached["id"]] = cached
+                    if cached is None:
+                        # Reconstruct a minimal DTO from the ledger row.
+                        cached = {
+                            "id": day_row["license_id"],
+                            "key": day_row["license_key"],
+                            "status": LicenseStatus.ACTIVE,
+                            "plan": DAILY_BETA_TRIAL_PLAN,
+                            "tier": "beta",
+                            "tier_name": _tiers.tier_name("beta"),
+                            "customer_id": f"{TRIAL_CUSTOMER_PREFIX}{now:%Y%m%d}",
+                            "customer_email": None,
+                            "created_at": now,
+                            "expires_at": exp_dt,
+                            "device_limit": 1,
+                            "features": list(TRIAL_FEATURES),
+                            "metadata": {"tier": "beta", "is_beta_user": True, "is_daily_trial": True, "grace_days": 0},
+                            "suspended": False,
+                        }
+                        self.licenses[cached["id"]] = cached
+                    return self._to_dto(cached)
+                else:
+                    raise TrialClaimError("TRIAL_ALREADY_USED", "今日1小时内测试用已用完，请明日再领")
+
+            # 4. Issue fresh daily card.
+            beta_hours = daily_beta_trial_hours()
+            beta_expires = now + timedelta(hours=beta_hours)
+            lic_id = f"lic_{uuid.uuid4().hex[:12]}"
+            lic_key = f"SSB-{uuid.uuid4().hex[:4].upper()}-{uuid.uuid4().hex[:4].upper()}-{uuid.uuid4().hex[:4].upper()}"
+            record = {
+                "id": lic_id,
+                "key": lic_key,
+                "status": LicenseStatus.ACTIVE,
+                "plan": DAILY_BETA_TRIAL_PLAN,
+                "tier": "beta",
+                "tier_name": _tiers.tier_name("beta"),
+                "customer_id": f"{TRIAL_CUSTOMER_PREFIX}{now:%Y%m%d}",
+                "customer_email": None,
+                "created_at": now,
+                "expires_at": beta_expires,
+                "device_limit": 1,
+                "features": list(TRIAL_FEATURES),
+                "metadata": {"tier": "beta", "is_beta_user": True, "is_daily_trial": True, "grace_days": 0},
+                "suspended": False,
+            }
+            act_record = {
+                "id": f"act_{uuid.uuid4().hex[:8]}",
+                "fingerprint": fp,
+                "name": hardware.hostname or "primary_device",
+                "activated_at": now,
+                "last_heartbeat_at": now,
+                "components": dict(hardware.components or {}),
+            }
+            day_row, _outcome = self.event_store.create_beta_daily_trial(
+                fp, claim_day, lic_id, lic_key, beta_expires,
+                client_ip=client_ip, now=now,
+                license_record=record, activation_record=act_record,
+            )
+            if _outcome == "daily_created":
+                self.licenses[lic_id] = record
+                self.activations.setdefault(lic_id, []).append(act_record)
+                self._sync_current_claims(record)
+                return self._to_dto(record)
+            # Concurrent race: another request created the same day row.
+            if _outcome == "daily_existing":
+                exp_text = day_row.get("expires_at", "")
+                try:
+                    exp_dt = datetime.fromisoformat(exp_text)
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                except (ValueError, TypeError):
+                    exp_dt = now + timedelta(hours=beta_hours)
+                if now < exp_dt:
+                    cached = self.licenses.get(day_row["license_id"], record)
+                    return self._to_dto(cached)
+                raise TrialClaimError("TRIAL_ALREADY_USED", "今日1小时内测试用已用完，请明日再领")
+            raise TrialClaimError("TRIAL_UNSUPPORTED", "unexpected daily trial outcome")
+        # ------------------------------------------------------------------ #
+        # END DAILY BETA TRIAL PATH                                            #
+        # ------------------------------------------------------------------ #
+
         store = self.event_store
         if not hasattr(store, "create_device_trial"):
             raise TrialClaimError("TRIAL_UNSUPPORTED", "event store cannot persist trials")
@@ -771,19 +930,6 @@ class InMemoryKeygenProvider(ILicenseProvider):
             or exp is None
             or exp <= now
         ):
-            # WEEKEND EVENT: expired self-service trial -> renew +24h (same key).
-            # Revert for official release: delete this if-block.
-            if (
-                rec.get("status") != LicenseStatus.REVOKED
-                and not rec.get("suspended")
-                and exp is not None
-                and rec.get("plan") == TRIAL_PLAN
-                and now < TRIAL_RECLAIM_EVENT_END_UTC
-            ):
-                new_exp = now + duration
-                rec["expires_at"] = new_exp
-                self.event_store.save_local_license(rec["id"], rec["key"], rec)
-                return self._to_dto(rec)
             raise TrialClaimError(CODE_ALREADY_USED, "trial already used on this machine")
         return self._to_dto(rec)
 
